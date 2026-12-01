@@ -256,6 +256,10 @@ namespace gspike::dk {
         const int k0 = j0 + nb + blockIdx.x * TILE;
         const int iend = min(d.size - 1, jend - 1 + kl);
         const int kend = min(d.size - 1, jend - 1 + kl + ku);
+        // Tiles outside the band (or past the matrix) contribute nothing, but
+        // still staged zeros and ran the whole FMA loop.
+        if(i0 > iend || k0 > kend) return;
+        if(i0 - (k0 + TILE - 1) > kl || (i0 + TILE - 1) - k0 < -ku) return;
         T* const __restrict__ ab = d.ab;
         __shared__ T ls[TILE][NB + 1], us[NB + 1][TILE + 1];
         const int tid = threadIdx.x;
