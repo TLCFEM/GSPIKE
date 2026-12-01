@@ -130,6 +130,19 @@ namespace gspike::dk {
     // many mostly idle threads, and a rank-4 update keeps enough work per tile
     // without the register pressure of wider panels.
     // ---------------------------------------------------------------------------
+    // Warp max-abs reduction that carries the index of the maximum along.
+    template<class T>
+    __device__ __forceinline__ void warp_argmax(T& bv, int& pv) {
+        for(int s = 16; s > 0; s >>= 1) {
+            const T ov = __shfl_down_sync(0xffffffffu, bv, s);
+            const int op = __shfl_down_sync(0xffffffffu, pv, s);
+            if(ov > bv) {
+                bv = ov;
+                pv = op;
+            }
+        }
+    }
+
     template<class T>
     __global__ void band_lu_panel(const pdesc<T>* __restrict__ pd, const int lda, const int kl, const int ku, int j0, const int nb, int* __restrict__ info, int* __restrict__ pivoted) {
         const pdesc<T> d = pd[blockIdx.x];
@@ -146,12 +159,49 @@ namespace gspike::dk {
         int* const __restrict__ piv = d.piv;
         int bad = 0;
         const int jend = min(n, j0 + nb);
+        __shared__ T sbv[32];
+        __shared__ int spv[32];
 
         for(int j = j0; j < jend; ++j) {
             const int iend = min(j + kl, n - 1);
             T* const cj = ab + (long long)j * lda - j + off;
 
-            if(tid < 32) { // warp 0 searches the pivot column in parallel
+            // A block-wide scan only pays off once the column is tall enough
+            // to amortize the extra reduction; fp64 compares cost more, so it
+            // needs a longer column before the switch.
+            const bool wide = (nt % 32 == 0) && (iend - j) >= (sizeof(T) <= 4 ? 192 : 448);
+            if(wide) {
+                int pv = j;
+                T bv = fabs(cj[j]);
+                for(int i = j + 1 + tid; i <= iend; i += nt) {
+                    const T v = fabs(cj[i]);
+                    if(v > bv) {
+                        bv = v;
+                        pv = i;
+                    }
+                }
+                const int lane = tid & 31, wid = tid >> 5;
+                warp_argmax(bv, pv);
+                if(lane == 0) {
+                    sbv[wid] = bv;
+                    spv[wid] = pv;
+                }
+                __syncthreads();
+                if(wid == 0) {
+                    bv = (lane < nwarps) ? sbv[lane] : T(0);
+                    pv = (lane < nwarps) ? spv[lane] : j;
+                    warp_argmax(bv, pv);
+                    if(lane == 0) {
+                        if(pv != j) atomicExch(pivoted, 1);
+                        if(!(bv > T(0))) { // exactly singular column: perturb it, remember the first one
+                            if(bad == 0) bad = d.row0 + j + 1;
+                            cj[pv] = T(1);
+                        }
+                        piv[j] = pv;
+                    }
+                }
+            }
+            else if(tid < 32) { // short column: warp 0 searches it in parallel
                 int pv = j;
                 T bv = fabs(cj[j]);
                 for(int i = j + 1 + tid; i <= iend; i += 32) {
@@ -161,14 +211,7 @@ namespace gspike::dk {
                         pv = i;
                     }
                 }
-                for(int s = 16; s > 0; s >>= 1) {
-                    const T ov = __shfl_down_sync(0xffffffffu, bv, s);
-                    const int op = __shfl_down_sync(0xffffffffu, pv, s);
-                    if(ov > bv) {
-                        bv = ov;
-                        pv = op;
-                    }
-                }
+                warp_argmax(bv, pv);
                 if(tid == 0) {
                     if(pv != j) atomicExch(pivoted, 1);
                     if(!(bv > T(0))) { // exactly singular column: perturb it, remember the first one
