@@ -130,6 +130,19 @@ namespace gspike::dk {
     // many mostly idle threads, and a rank-4 update keeps enough work per tile
     // without the register pressure of wider panels.
     // ---------------------------------------------------------------------------
+    // Warp max-abs reduction that carries the index of the maximum along.
+    template<class T>
+    __device__ __forceinline__ void warp_argmax(T& bv, int& pv) {
+        for(int s = 16; s > 0; s >>= 1) {
+            const T ov = __shfl_down_sync(0xffffffffu, bv, s);
+            const int op = __shfl_down_sync(0xffffffffu, pv, s);
+            if(ov > bv) {
+                bv = ov;
+                pv = op;
+            }
+        }
+    }
+
     template<class T>
     __global__ void band_lu_panel(const pdesc<T>* __restrict__ pd, const int lda, const int kl, const int ku, int j0, const int nb, int* __restrict__ info, int* __restrict__ pivoted) {
         const pdesc<T> d = pd[blockIdx.x];
@@ -146,12 +159,49 @@ namespace gspike::dk {
         int* const __restrict__ piv = d.piv;
         int bad = 0;
         const int jend = min(n, j0 + nb);
+        __shared__ T sbv[32];
+        __shared__ int spv[32];
 
         for(int j = j0; j < jend; ++j) {
             const int iend = min(j + kl, n - 1);
             T* const cj = ab + (long long)j * lda - j + off;
 
-            if(tid < 32) { // warp 0 searches the pivot column in parallel
+            // A block-wide scan only pays off once the column is tall enough
+            // to amortize the extra reduction; fp64 compares cost more, so it
+            // needs a longer column before the switch.
+            const bool wide = (nt % 32 == 0) && (iend - j) >= (sizeof(T) <= 4 ? 192 : 448);
+            if(wide) {
+                int pv = j;
+                T bv = fabs(cj[j]);
+                for(int i = j + 1 + tid; i <= iend; i += nt) {
+                    const T v = fabs(cj[i]);
+                    if(v > bv) {
+                        bv = v;
+                        pv = i;
+                    }
+                }
+                const int lane = tid & 31, wid = tid >> 5;
+                warp_argmax(bv, pv);
+                if(lane == 0) {
+                    sbv[wid] = bv;
+                    spv[wid] = pv;
+                }
+                __syncthreads();
+                if(wid == 0) {
+                    bv = (lane < nwarps) ? sbv[lane] : T(0);
+                    pv = (lane < nwarps) ? spv[lane] : j;
+                    warp_argmax(bv, pv);
+                    if(lane == 0) {
+                        if(pv != j) atomicExch(pivoted, 1);
+                        if(!(bv > T(0))) { // exactly singular column: perturb it, remember the first one
+                            if(bad == 0) bad = d.row0 + j + 1;
+                            cj[pv] = T(1);
+                        }
+                        piv[j] = pv;
+                    }
+                }
+            }
+            else if(tid < 32) { // short column: warp 0 searches it in parallel
                 int pv = j;
                 T bv = fabs(cj[j]);
                 for(int i = j + 1 + tid; i <= iend; i += 32) {
@@ -161,14 +211,7 @@ namespace gspike::dk {
                         pv = i;
                     }
                 }
-                for(int s = 16; s > 0; s >>= 1) {
-                    const T ov = __shfl_down_sync(0xffffffffu, bv, s);
-                    const int op = __shfl_down_sync(0xffffffffu, pv, s);
-                    if(ov > bv) {
-                        bv = ov;
-                        pv = op;
-                    }
-                }
+                warp_argmax(bv, pv);
                 if(tid == 0) {
                     if(pv != j) atomicExch(pivoted, 1);
                     if(!(bv > T(0))) { // exactly singular column: perturb it, remember the first one
@@ -256,6 +299,10 @@ namespace gspike::dk {
         const int k0 = j0 + nb + blockIdx.x * TILE;
         const int iend = min(d.size - 1, jend - 1 + kl);
         const int kend = min(d.size - 1, jend - 1 + kl + ku);
+        // Tiles outside the band (or past the matrix) contribute nothing, but
+        // still staged zeros and ran the whole FMA loop.
+        if(i0 > iend || k0 > kend) return;
+        if(i0 - (k0 + TILE - 1) > kl || (i0 + TILE - 1) - k0 < -ku) return;
         T* const __restrict__ ab = d.ab;
         __shared__ T ls[TILE][NB + 1], us[NB + 1][TILE + 1];
         const int tid = threadIdx.x;
@@ -841,23 +888,29 @@ namespace gspike::dk {
             }
         }
 
-        T* const bci = bc + (long long)i * klu * klu;
-        T* const cci = cc + (long long)i * klu * klu;
-        for(int e = threadIdx.x; e < klu * klu; e += blockDim.x) {
-            bci[e] = T(0);
-            cci[e] = T(0);
-        }
-        __syncthreads();
-        for(int e = threadIdx.x; e < klu * klu; e += blockDim.x) {
-            const int a = e % klu, b = e / klu;
-            const long long gr = d.row0 + a;
-            const long long gcm = (long long)d.row0 - klu + b;
-            const long long offm = gr - gcm;
-            if(gcm >= 0 && offm >= -ku && offm <= kl) bci[(long long)a + (long long)b * klu] = A[gcm * ldaA + ku + offm];
-            const long long gp = (long long)d.row0 + n - klu + a;
-            const long long gcp = (long long)d.row0 + n + b;
-            const long long offp = gp - gcp;
-            if(gcp < N && offp >= -ku && offp <= kl) cci[(long long)a + (long long)b * klu] = A[gcp * ldaA + ku + offp];
+        // The coupling blocks depend only on blockIdx.x; build them once per
+        // partition instead of repeating the identical writes in every
+        // blockIdx.y slab.  blockIdx.y is block-uniform, so the guard and the
+        // __syncthreads inside it are uniform as well.
+        if(blockIdx.y == 0) {
+            T* const bci = bc + (long long)i * klu * klu;
+            T* const cci = cc + (long long)i * klu * klu;
+            for(int e = threadIdx.x; e < klu * klu; e += blockDim.x) {
+                bci[e] = T(0);
+                cci[e] = T(0);
+            }
+            __syncthreads();
+            for(int e = threadIdx.x; e < klu * klu; e += blockDim.x) {
+                const int a = e % klu, b = e / klu;
+                const long long gr = d.row0 + a;
+                const long long gcm = (long long)d.row0 - klu + b;
+                const long long offm = gr - gcm;
+                if(gcm >= 0 && offm >= -ku && offm <= kl) bci[(long long)a + (long long)b * klu] = A[gcm * ldaA + ku + offm];
+                const long long gp = (long long)d.row0 + n - klu + a;
+                const long long gcp = (long long)d.row0 + n + b;
+                const long long offp = gp - gcp;
+                if(gcp < N && offp >= -ku && offp <= kl) cci[(long long)a + (long long)b * klu] = A[gcp * ldaA + ku + offp];
+            }
         }
     }
 

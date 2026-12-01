@@ -19,6 +19,7 @@ Factorization is timed once, solve is averaged over five solves, and times are i
 ./build/spike_bench --type mixed           # default sweep, mixed
 ./build/spike_bench --full-spikes --type mixed    # force full-spike solves
 ./build/spike_bench --no-full-spikes --type mixed # force two-solve correction
+./build/spike_bench --no-tensor-cores --type mixed # force the scalar solve tile
 ./build/spike_bench --profile --type mixed        # per-phase GPU timings
 ./build/spike_bench --type cpu             # original Fortran solver
 ./build/spike_bench --compare              # CPU double vs GPU mixed sweep
@@ -33,20 +34,21 @@ Measured on the L40 with the default sweep (same setup as the table below):
 
 | type | n | klu | nrhs | parts | factor ms | solve ms | total ms | mem MB | rel. residual |
 |------|--:|----:|-----:|------:|----------:|---------:|---------:|-------:|--------------:|
-| mixed | 10000 | 100 | 1 | 5 | 11.35 | 2.81 | 14.16 | 32 | 1.4e-13 |
-| mixed | 25000 | 250 | 1 | 4 | 48.15 | 15.05 | 63.20 | 188 | 3.2e-13 |
-| mixed | 50000 | 500 | 2 | 4 | 170.42 | 37.56 | 207.98 | 750 | 6.4e-13 |
-| mixed | 80000 | 800 | 1 | 4 | 488.52 | 81.76 | 570.28 | 1908 | 1.0e-12 |
-| float16 | 10000 | 100 | 1 | 5 | 11.20 | 1.36 | 12.56 | 12 | 2.7e-03 |
-| float16 | 25000 | 250 | 1 | 4 | 98.35 | 13.98 | 112.33 | 54 | 4.0e-03 |
-| float16 | 50000 | 500 | 2 | 4 | 351.79 | 36.52 | 388.31 | 210 | 5.2e-03 |
-| float16 | 80000 | 800 | 1 | 4 | 1017.78 | 79.94 | 1097.72 | 1026 | 5.8e-03 |
-| mixed16 | 10000 | 100 | 1 | 5 | 11.25 | 7.25 | 18.50 | 16 | 9.5e-14 |
-| mixed16 | 25000 | 250 | 1 | 4 | 44.97 | 35.01 | 79.99 | 94 | 4.3e-13 |
-| mixed16 | 50000 | 500 | 2 | 4 | 168.36 | 94.94 | 263.30 | 376 | 1.2e-12 |
-| mixed16 | 80000 | 800 | 1 | 4 | 481.03 | 208.33 | 689.36 | 960 | 1.9e-12 |
+| mixed | 10000 | 100 | 1 | 5 | 11.18 | 2.80 | 13.98 | 32 | 1.4e-13 |
+| mixed | 25000 | 250 | 1 | 4 | 44.30 | 15.05 | 59.35 | 188 | 3.2e-13 |
+| mixed | 50000 | 500 | 2 | 4 | 143.28 | 37.57 | 180.85 | 750 | 6.4e-13 |
+| mixed | 80000 | 800 | 1 | 4 | 395.39 | 81.80 | 477.19 | 1908 | 1.0e-12 |
+| float16 | 10000 | 100 | 1 | 5 | 11.10 | 1.36 | 12.45 | 12 | 2.7e-03 |
+| float16 | 25000 | 250 | 1 | 4 | 40.91 | 4.38 | 45.29 | 70 | 4.0e-03 |
+| float16 | 50000 | 500 | 2 | 4 | 140.65 | 17.40 | 158.05 | 278 | 5.2e-03 |
+| float16 | 80000 | 800 | 1 | 4 | 383.37 | 37.68 | 421.05 | 712 | 5.8e-03 |
+| mixed16 | 10000 | 100 | 1 | 5 | 11.16 | 7.27 | 18.43 | 16 | 9.0e-14 |
+| mixed16 | 25000 | 250 | 1 | 4 | 41.49 | 35.01 | 76.50 | 94 | 4.3e-13 |
+| mixed16 | 50000 | 500 | 2 | 4 | 142.07 | 95.12 | 237.19 | 376 | 1.2e-12 |
+| mixed16 | 80000 | 800 | 1 | 4 | 384.08 | 208.27 | 592.35 | 960 | 1.9e-12 |
 
 The half factorization is slightly faster and retains half the device memory, but four refinement passes make the half mixed solve ~2.5× slower and its total ~20–30% slower than the float mixed path.
+The blocked spike solve uses TF32 (float) or FP16 (half) tensor cores automatically on compute capability 8.0 or newer; the factorization, the sequential panel solves and all fp64 work stay on the scalar path. `--no-tensor-cores` (or `opts::tensor_cores = false`) forces the scalar register tile for comparison, and residuals are unchanged on both paths. On the L40 this moves the spike phase of `mixed 50000 500 2` from 43.1 to 30.5 ms.
 `--profile` adds opt-in phase timings to stderr (it adds synchronizations, so it is not used for the headline numbers).
 Default sweeps use bands around 1% of `n` and few RHS; the largest case is `n = 80000, klu = 800`.
 `--type cpu` and `--compare` require the CPU reference.
@@ -198,5 +200,5 @@ The private band-factor buffer has `lda_f = 3001` → 3,301,100,000 elements (13
 ## Profiling and optimization notes
 
 - **Blocked spike solve.** Band factors are loaded once per 64 columns instead of once per column: the spike phase at `n = 50000, klu = 500` fell from **187 ms to ~43 ms** in fp32, taking factorization from ~312 ms to ~170 ms.
-- **Phase visibility.** `--profile` at `n = 50000, klu = 500, nrhs = 2, parts = 4` (mixed) reports, in ms: pack 7.0, band LU 81.3, reciprocal diagonal 0.05, spikes 43.1, reduced LU 32.4; a solve takes 12.5 (first band solve), 0.04 (interface RHS), 4.5 (reduced solve), 0.8 (full-spike correction).
+- **Phase visibility.** `--profile` at `n = 50000, klu = 500, nrhs = 2, parts = 4` (mixed) reports, in ms: pack 4.7, band LU 75.1, reciprocal diagonal 0.05, spikes 30.5, reduced LU 29.3; a solve takes 12.5 (first band solve), 0.04 (interface RHS), 4.5 (reduced solve), 0.8 (full-spike correction).
   The reduced system is still a single CUDA block — the next scaling target.

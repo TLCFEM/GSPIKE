@@ -14,6 +14,7 @@
 #include "common.cuh"
 #include "gspike/spike.h"
 #include "kernels_half.cuh"
+#include "kernels_tc.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -166,7 +167,7 @@ namespace gspike {
         // B rows are solved sequentially by one warp per RHS, then the panel
         // is applied to C columns with a register micro-tile.  Only for the
         // unpivoted, many-RHS case; everything else keeps the scalar path.
-        void launch_band_solve_blocked(__half* rhs, const int ldr, const int ncols, const int maxsize, const int ncC = 0) const {
+        void launch_band_solve_blocked(__half* rhs, const int ldr, const int ncols, const int maxsize, const bool use_tc, const int ncC = 0) const {
             // B=32 keeps shared memory small enough for fp64 and half alike;
             // C/R are the largest tiles that fit 48 KB with 256 threads.
             constexpr int B = 32, C = 64, R = 64;
@@ -177,13 +178,15 @@ namespace gspike {
             const dim3 gbwd((ncols + C - 1) / C, (kl + ku + R - 1) / R, p);
             for(int j0 = 0; j0 < maxsize; j0 += B) {
                 dk::band_solve_fwd_panel<__half, B><<<gpanel, 1024>>>(d_pd.get(), lda_f, kl, ku, j0, rhs, ldr, ncols, ncC);
-                dk::band_solve_fwd_update<__half, B, C, R><<<gfwd, (R / 4) * (C / 4)>>>(d_pd.get(), lda_f, kl, ku, j0, rhs, ldr, ncols, ncC);
+                if(use_tc) dk::band_solve_fwd_update_tc16<B, C, R><<<gfwd, 256>>>(d_pd.get(), lda_f, kl, ku, j0, rhs, ldr, ncols, ncC);
+                else dk::band_solve_fwd_update<__half, B, C, R><<<gfwd, (R / 4) * (C / 4)>>>(d_pd.get(), lda_f, kl, ku, j0, rhs, ldr, ncols, ncC);
             }
             const int npanels = (maxsize + B - 1) / B;
             for(int pi = npanels - 1; pi >= 0; --pi) {
                 const int i0 = pi * B;
                 dk::band_solve_bwd_panel<__half, B><<<gpanel, 1024>>>(d_pd.get(), lda_f, kl, ku, i0, d_diag.get(), rhs, ldr, ncols);
-                dk::band_solve_bwd_update<__half, B, C, R><<<gbwd, (R / 4) * (C / 4)>>>(d_pd.get(), lda_f, kl, ku, i0, rhs, ldr, ncols);
+                if(use_tc) dk::band_solve_bwd_update_tc16<B, C, R><<<gbwd, 256>>>(d_pd.get(), lda_f, kl, ku, i0, rhs, ldr, ncols);
+                else dk::band_solve_bwd_update<__half, B, C, R><<<gbwd, (R / 4) * (C / 4)>>>(d_pd.get(), lda_f, kl, ku, i0, rhs, ldr, ncols);
             }
             detail::check(cudaGetLastError());
         }
@@ -304,10 +307,11 @@ namespace gspike {
         // The blocked solve needs an unpivoted LU and enough RHS to amortize
         // the extra launches; narrow bands stay on the scalar path.
         const bool blocked = ncol >= 128 && kl + ku >= 64 && !q->band_lu_pivoted();
+        const bool use_tc = q->o.tensor_cores && detail::tensor_cores_available();
         for(int c0 = 0; c0 < ncol; c0 += chunk) {
             const int nc = std::min(chunk, ncol - c0);
             dk::spike_rhs<__half><<<dim3(p, nc), block>>>(q->d_pd.get(), q->d_bc.get(), q->d_cc.get(), klu, rhs.get(), n, c0, ncol);
-            if(blocked) q->launch_band_solve_blocked(rhs.get(), n, nc, *std::ranges::max_element(size), std::min(nc, std::max(0, klu - c0)));
+            if(blocked) q->launch_band_solve_blocked(rhs.get(), n, nc, *std::ranges::max_element(size), use_tc, std::min(nc, std::max(0, klu - c0)));
             else q->launch_band_solve(q->d_pd.get(), p, lda_f, kl, ku, q->d_diag.get(), rhs.get(), n, nc);
             dk::spike_extract<__half><<<dim3(p, nb), block>>>(q->d_pd.get(), rhs.get(), n, klu, c0, nc, q->d_sp.get());
             if(q->d_fs) dk::copy_mat<__half><<<nc, block>>>(n, rhs.get(), n, q->d_fs.get() + (long long)c0 * n, n);
