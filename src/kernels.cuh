@@ -841,23 +841,29 @@ namespace gspike::dk {
             }
         }
 
-        T* const bci = bc + (long long)i * klu * klu;
-        T* const cci = cc + (long long)i * klu * klu;
-        for(int e = threadIdx.x; e < klu * klu; e += blockDim.x) {
-            bci[e] = T(0);
-            cci[e] = T(0);
-        }
-        __syncthreads();
-        for(int e = threadIdx.x; e < klu * klu; e += blockDim.x) {
-            const int a = e % klu, b = e / klu;
-            const long long gr = d.row0 + a;
-            const long long gcm = (long long)d.row0 - klu + b;
-            const long long offm = gr - gcm;
-            if(gcm >= 0 && offm >= -ku && offm <= kl) bci[(long long)a + (long long)b * klu] = A[gcm * ldaA + ku + offm];
-            const long long gp = (long long)d.row0 + n - klu + a;
-            const long long gcp = (long long)d.row0 + n + b;
-            const long long offp = gp - gcp;
-            if(gcp < N && offp >= -ku && offp <= kl) cci[(long long)a + (long long)b * klu] = A[gcp * ldaA + ku + offp];
+        // The coupling blocks depend only on blockIdx.x; build them once per
+        // partition instead of repeating the identical writes in every
+        // blockIdx.y slab.  blockIdx.y is block-uniform, so the guard and the
+        // __syncthreads inside it are uniform as well.
+        if(blockIdx.y == 0) {
+            T* const bci = bc + (long long)i * klu * klu;
+            T* const cci = cc + (long long)i * klu * klu;
+            for(int e = threadIdx.x; e < klu * klu; e += blockDim.x) {
+                bci[e] = T(0);
+                cci[e] = T(0);
+            }
+            __syncthreads();
+            for(int e = threadIdx.x; e < klu * klu; e += blockDim.x) {
+                const int a = e % klu, b = e / klu;
+                const long long gr = d.row0 + a;
+                const long long gcm = (long long)d.row0 - klu + b;
+                const long long offm = gr - gcm;
+                if(gcm >= 0 && offm >= -ku && offm <= kl) bci[(long long)a + (long long)b * klu] = A[gcm * ldaA + ku + offm];
+                const long long gp = (long long)d.row0 + n - klu + a;
+                const long long gcp = (long long)d.row0 + n + b;
+                const long long offp = gp - gcp;
+                if(gcp < N && offp >= -ku && offp <= kl) cci[(long long)a + (long long)b * klu] = A[gcp * ldaA + ku + offp];
+            }
         }
     }
 
