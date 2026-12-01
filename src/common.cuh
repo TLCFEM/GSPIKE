@@ -15,6 +15,16 @@ namespace gspike::detail {
         if(e != cudaSuccess) throw std::runtime_error(std::string("gspike: ") + cudaGetErrorString(e));
     }
 
+    // Tensor cores for the blocked spike solve need TF32/FP16 MMA, i.e. Ampere
+    // (cc 8.0) or newer.  fp64 deliberately stays on the scalar register tile,
+    // so this is the single runtime gate for the tensor path.
+    inline bool tensor_cores_available() {
+        int dev = 0, major = 0;
+        return cudaGetDevice(&dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+               major >= 8;
+    }
+
     // Owning device allocation with a predictable lifetime.  Kernels still
     // take plain pointers through get().
     template<class T>
