@@ -99,6 +99,10 @@ namespace gspike {
         // Print per-phase GPU timings to stderr for factorization and solve.
         // Intended for profiling; adds event synchronizations when enabled.
         bool profile = false;
+        // Use TF32/FP16 tensor cores for the blocked spike solve when the
+        // device supports it (compute capability >= 8.0).  Default on; set it
+        // to false to force the scalar register-tile path.
+        bool tensor_cores = true;
     };
 
     struct stats {

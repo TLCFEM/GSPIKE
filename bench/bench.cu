@@ -33,6 +33,7 @@ namespace {
     bool g_full_spikes = false;
     bool g_no_full_spikes = false;
     bool g_profile = false;
+    bool g_tensor_cores = true;
 
     enum class mode {
         fp16,
@@ -243,6 +244,7 @@ namespace {
         o.full_spikes = g_full_spikes;
         o.auto_full_spikes = !g_no_full_spikes;
         o.profile = g_profile;
+        o.tensor_cores = g_tensor_cores;
 
         size_t free0 = 0, total_mem = 0;
         ck(cudaMemGetInfo(&free0, &total_mem));
@@ -461,7 +463,7 @@ int main(const int argc, char** argv) {
     for(; pos < argc; ++pos) {
         if(std::strcmp(argv[pos], "--type") == 0 && pos + 1 < argc) {
             if(!parse_type(argv[++pos], kind)) {
-                gspike::detail::print("usage: {} [--type float16|mixed16|float|double|mixed|cpu] [--compare] [--full-spikes|--no-full-spikes] [--profile] [--cpu-threads N] [n klu nrhs [parts]]\n", argv[0]);
+                gspike::detail::print("usage: {} [--type float16|mixed16|float|double|mixed|cpu] [--compare] [--full-spikes|--no-full-spikes] [--tensor-cores|--no-tensor-cores] [--profile] [--cpu-threads N] [n klu nrhs [parts]]\n", argv[0]);
                 return 2;
             }
         }
@@ -477,11 +479,17 @@ int main(const int argc, char** argv) {
         else if(std::strcmp(argv[pos], "--profile") == 0) {
             g_profile = true;
         }
+        else if(std::strcmp(argv[pos], "--tensor-cores") == 0) {
+            g_tensor_cores = true;
+        }
+        else if(std::strcmp(argv[pos], "--no-tensor-cores") == 0) {
+            g_tensor_cores = false;
+        }
         else if(std::strcmp(argv[pos], "--cpu-threads") == 0 && pos + 1 < argc) {
             cpu_threads = std::atoi(argv[++pos]);
         }
         else if(argv[pos][0] == '-') {
-            gspike::detail::print("usage: {} [--type float16|mixed16|float|double|mixed|cpu] [--compare] [--full-spikes|--no-full-spikes] [--profile] [--cpu-threads N] [n klu nrhs [parts]]\n", argv[0]);
+            gspike::detail::print("usage: {} [--type float16|mixed16|float|double|mixed|cpu] [--compare] [--full-spikes|--no-full-spikes] [--tensor-cores|--no-tensor-cores] [--profile] [--cpu-threads N] [n klu nrhs [parts]]\n", argv[0]);
             return 2;
         }
         else {

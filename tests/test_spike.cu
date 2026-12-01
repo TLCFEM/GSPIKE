@@ -169,7 +169,7 @@ namespace {
     }
 
     template<class T>
-    void run_case(const std::string& name, const band& A, const int nrhs, const unsigned seed, const bool reference, const int parts = 0, const double err_tol = -1.0, const double res_tol = -1.0) {
+    void run_case(const std::string& name, const band& A, const int nrhs, const unsigned seed, const bool reference, const int parts = 0, const double err_tol = -1.0, const double res_tol = -1.0, const bool use_tc = true) {
         const int n = A.n, lda = A.lda(), ldb = n;
         std::vector<T> h((size_t)lda * n), b((size_t)ldb * nrhs);
         for(size_t i = 0; i < h.size(); ++i) h[i] = (T)A.a[i];
@@ -185,6 +185,7 @@ namespace {
 
         gspike::opts o;
         o.parts = parts;
+        o.tensor_cores = use_tc;
         gspike::stats st;
         const int info = gspike::spike_gbsv<T>(n, A.kl, A.ku, nrhs, da.p, lda, db.p, ldb, o, &st);
 
@@ -333,6 +334,11 @@ namespace {
         { // larger, residual check only
             const band A = make_random(3000, 6, 6, true, 11);
             run_case<T>("large", A, 2, 12, false);
+        }
+        { // the tensor-core solve updates and the scalar fallback must agree
+            const band A = make_random(1200, 90, 90, true, 41);
+            run_case<T>("tc auto", A, 2, 41, false, 4, -1.0, -1.0, true);
+            run_case<T>("tc off", A, 2, 42, false, 4, -1.0, -1.0, false);
         }
         { // wide bands use the blocked spike solve; the sparse C-spike forward
           // sweep must agree with the full sweep, including asymmetric bands.
@@ -685,6 +691,12 @@ namespace {
         run_case<__half>("half single part", make_random(400, 4, 4, true, 103), 4, 105, false, 1, -1.0, 1e-2);
         run_case<__half>("half wide band", make_random(600, 60, 60, true, 106), 2, 107, false, 4, -1.0, 1e-2);
         run_case<__half>("half non dominant", make_random(150, 3, 3, false, 108, 0.9), 2, 109, false, 0, -1.0, 1e-1);
+
+        // FP16 tensor-core update and its scalar fallback (klu=64 puts the
+        // solve on the blocked path with 2*klu=128 columns).
+        const band tcA = make_random(800, 64, 64, true, 112);
+        run_case<__half>("half tc auto", tcA, 2, 113, false, 4, -1.0, 1e-2, true);
+        run_case<__half>("half tc off", tcA, 2, 114, false, 4, -1.0, 1e-2, false);
 
         // Reuse the factorization and check the determinant API.
         {
