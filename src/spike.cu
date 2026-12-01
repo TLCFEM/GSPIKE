@@ -168,7 +168,9 @@ namespace gspike {
         void launch_band_solve_blocked(T* rhs, const int ldr, const int ncols, const int maxsize, const bool use_tc, const int ncC = 0) const {
             // B=32 keeps shared memory at 32 KB in fp64; C/R are the largest
             // tiles that still fit 48 KB and fill the GPU with 256 threads.
-            constexpr int B = 32, C = 64, R = 64;
+            // Single precision uses a 64-row panel: it halves the number of
+            // sequential panel steps, and the 32 KB staging still fits.
+            constexpr int B = (sizeof(T) <= 4) ? 64 : 32, C = 64, R = 64;
             const dim3 gpanel(p, (ncols + 31) / 32);
             // kl may be zero (pure upper band); still launch one row tile so
             // the kernel can exit cleanly instead of receiving a zero grid.
