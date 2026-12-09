@@ -17,105 +17,158 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 <div align="center">
 
-# ⚡ `GSPIKE`
+# ⚡ GSPIKE
 
-**A mixed-precision GPU direct solver for banded linear systems.**
-**Factor once. Solve fast. Keep the residual.**
+**GPU direct solver for banded linear systems.**
 
-[![CUDA](https://img.shields.io/badge/CUDA-GPU-76B900?logo=nvidia&logoColor=white&style=flat-square)](https://developer.nvidia.com/cuda-zone)
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white&style=flat-square)](https://isocpp.org/)
-![Dependencies](https://img.shields.io/badge/link%20deps-CUDA%20runtime%20only-success?style=flat-square)
+`A X = B` · banded `A` · LAPACK band storage · CUDA C++20
+
+[![CUDA](https://img.shields.io/badge/CUDA-12.6-76B900?logo=nvidia&logoColor=white&style=for-the-badge)](https://developer.nvidia.com/cuda-zone)
+[![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white&style=for-the-badge)](https://isocpp.org/)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
+[![Dependencies](https://img.shields.io/badge/link%20deps-cudart%20only-success?style=for-the-badge)](#build)
 
 </div>
 
 ---
 
-`GSPIKE` is a small C++20 CUDA library for solving $AX=B$ when $A$ is banded.
-It is a GPU port of the Fortran SPIKE solver: the matrix is split into independent diagonal blocks, factored in parallel, and the coupling between blocks is solved through a tiny interface system.
-Support for `float` and `double` is built in, including a mixed-precision path that factorizes in `float` and recovers near-`double` accuracy with a `double` residual.
+> **Factor once · solve many · float factorization · double residual · near-double accuracy.**
 
-## ✨ Why `GSPIKE`?
+## At a Glance
 
-| | What you get |
+| | |
 |---|---|
-| 🚀 **Throughput** | Blocked band LU and a blocked triangular solve that reuses band factors across many right-hand sides at once. |
-| 🎯 **Mixed Precision** | Float factorization + double residual + one correction step: near-double accuracy at a fraction of the fp64 cost. |
-| 🧠 **Memory-aware** | Full spike vectors are kept automatically when they fit, removing a second band solve from every solve. |
-| 🛡️ **Robust** | Partial pivoting with a scalar fallback; non-dominant and asymmetric bands are covered by the test suite. |
-| 🧩 **Small** | One public API in two headers, three scalar types (`float`, `double`, CUDA `__half`), no dependency beyond the CUDA runtime. `A` is never modified. |
-| 🔬 **Observable** | `--profile` reports factorization and solve phase timings; the benchmark reports GFLOP/s and retained device memory. |
+| **Problem** | $A X = B$, with $A$ an $n \times n$ banded matrix |
+| **Bandwidths** | Lower `kl`, upper `ku`, `klu = max(kl, ku)` |
+| **Storage** | LAPACK band layout, `lda >= kl + ku + 1`; `A` is read-only |
+| **Right-hand sides** | `nrhs` columns, column-major; `B` is overwritten with `X` |
+| **Scalars** | `float`, `double`, CUDA `__half` |
+| **Mixed paths** | `float` factorization + `double` residual; `__half` factorization + four `double` refinements |
+| **Parallelism** | One CUDA block per band panel; `p` independent diagonal partitions |
+| **Tensor cores** | TF32 for `float`, FP16 for `__half`, compute capability ≥ 8.0 |
+| **Build** | CMake ≥ 3.24, C++20, CUDA |
+| **Link dependency** | CUDA runtime (`cudart`) |
+| **License** | GPL-3.0 |
 
-## 🚀 Quick Start
+## Quick Start
 
 ```cpp
 #include <gspike/spike.h>
 
-// dA, dB live in device memory; A is read-only, B is overwritten with X.
-gspike::opts o; // defaults are fine
+// dA, dB are device pointers.
+// A is read-only. B is overwritten with X.
+gspike::opts  o;
 gspike::stats st;
-int info = gspike::spike_gbsv<double>(n, kl, ku, nrhs, dA, lda, dB, ldb, o, &st);
-// info == 0 means success
+
+int info = gspike::spike_gbsv<double>(
+    n, kl, ku, nrhs,
+    dA, lda,
+    dB, ldb,
+    o, &st
+);
+
+// info == 0: success
 ```
 
-Solve many right-hand sides from one factorization:
+Reuse one factorization across multiple right-hand sides:
 
 ```cpp
 gspike::solver<double> s(n, kl, ku, dA, lda);
-s.solve(nrhs, dB, ldb, &st); // call repeatedly
+s.solve(nrhs, dB, ldb, &st); // repeat as needed
 ```
 
-Or use the mixed-precision path for a double matrix:
+Double matrix, float factorization, double residual:
 
 ```cpp
 gspike::mixed_solver s(n, kl, ku, dA, lda);
-s.solve(nrhs, dB, ldb, &st); // two float solves + one double residual
+s.solve(nrhs, dB, ldb, &st);
 ```
 
-### Pick Your Solver
+Half-precision paths:
 
-| API | Factorization | Correction | Best for |
+```cpp
+#include <gspike/spike_half.h>
+
+gspike::half_solver       h(n, kl, ku, dHalfA, lda); // __half factors
+gspike::mixed_half_solver m(n, kl, ku, dA, lda);     // __half factors, double matrix
+```
+
+## Solver Catalog
+
+| API | Factorization | Correction | Repeated solves |
 |---|---|---|---|
-| `spike_gbsv<T>` | once, internally | — | one-off solves |
-| `solver<T>` | once, explicitly | optional full-spike matvec | many RHS against the same matrix |
-| `mixed_solver` | `float` | `double` residual + float solve | double problems at near-float cost |
-| `solver<__half>` / `half_solver` | `__half` | optional full-spike matvec | half precision, half the factor memory |
-| `mixed_half_solver` | `__half` | four `double` residual refinements | double problems at half factor cost |
+| `spike_gbsv<T>` | Internal, once | — | — |
+| `solver<T>` | Explicit, once | Optional full-spike matvec | Yes |
+| `mixed_solver` | `float` | `double` residual + `float` solve | Yes |
+| `solver<__half>` / `half_solver` | `__half` | Optional full-spike matvec | Yes |
+| `mixed_half_solver` | `__half` | Four `double`-residual refinements | Yes |
 
-`float_solver`, `double_solver` and `half_solver` are aliases for `solver<float>`, `solver<double>` and `solver<__half>`.
+Aliases: `float_solver` = `solver<float>`, `double_solver` = `solver<double>`, `half_solver` = `solver<__half>`.
 
-## 🧭 How It Works
+## Precision Map
+
+Measured relative residuals over the default benchmark sweep:
+
+| Path | Factorization | Correction | Relative residual | Factor storage |
+|---|---|---|---|---|
+| `double` | `double` | — | `7.8e-16 … 2.1e-15` | `double` |
+| `float` | `float` | — | `3.5e-07 … 9.6e-07` | `float` |
+| `mixed` | `float` | One `double` residual + `float` solve | `1.4e-13 … 1.0e-12` | `float` |
+| `float16` | `__half` | — | `2.7e-03 … 5.8e-03` | `__half` |
+| `mixed16` | `__half` | Four `double` residuals | `9.0e-14 … 1.9e-12` | `__half` |
+
+## Algorithm
 
 ```mermaid
 flowchart LR
-    A["Banded A<br/>+ few RHS"] --> B["Split into p partitions"]
-    B --> C["Blocked band LU<br/>4-column panels"]
-    C --> D["Blocked triangular solve<br/>2·klu spike columns"]
-    D --> E["Reduced interface system<br/>2·klu·(p−1) unknowns"]
-    E --> F["Interface solve<br/>+ full-spike correction"]
-    F --> G["Solution X"]
+    A["Banded A<br/>+ RHS"] --> B["p diagonal partitions"]
+    B --> C["Blocked band LU<br/>4-column panels<br/>partial pivoting"]
+    C --> D["Block spikes<br/>2·klu columns"]
+    D --> E["Interface system<br/>2·klu·(p−1) unknowns<br/>half-bandwidth 3·klu"]
+    E --> F["Interface factorization<br/>+ interface solve"]
+    F --> G["Back-substitute blocks<br/>+ full-spike correction"]
+    G --> H["X"]
 ```
 
-Single-level SPIKE-DS with `klu = max(kl, ku)` interface unknowns per side:
+1. Split $A$ into `p` contiguous diagonal partitions.
+2. Factor each partition with blocked band LU and partial pivoting. Factors use a private `2*kl + ku + 1` band buffer.
+3. Solve each partition against its coupling columns: `Vp_i = A_ii⁻¹ C_i`, `Vm_i = A_ii⁻¹ B_i`.
+4. Assemble the block-tridiagonal interface system, factor it, and solve it.
+5. Back-substitute the interface unknowns and solve each partition.
 
-1. Split the matrix into `p` contiguous diagonal blocks and factor each block in parallel with a blocked band LU with partial pivoting (one CUDA block per panel, tiled rank-4 trailing updates).
-   `A` is untouched; factors live in a private band buffer in LAPACK's `2*kl + ku + 1` layout.
-2. Solve each block against its coupling columns to obtain the spikes `Vp_i = A_ii⁻¹ C_i` and `Vm_i = A_ii⁻¹ B_i` (`2*klu` columns in total).
-3. Eliminate the interiors.
-   What remains is a `2*klu*(p-1)` block-tridiagonal interface system, assembled in band storage with half-bandwidth `3*klu` and factored once with the same band LU kernel.
-4. Back-substitute the interface unknowns, correct the coupling rows of each block, then solve each block.
+The automatic partitioner selects `p` from block parallelism, interface-system cost, and a 320 MB cap on interface factors. `p == 1` is plain parallel band LU.
 
-The partition count is chosen automatically by balancing block parallelism against the cost of the reduced interface system, subject to a memory cap on its factors.
-Narrow bands get more partitions; wider bands get fewer.
-Every partition keeps enough rows to factor efficiently, and `p == 1` degenerates to a plain parallel band LU.
+## Performance
 
-Measured performance and how to reproduce it live in [bench/README.md](bench/README.md).
+Snapshot: NVIDIA L40 (cc 8.9, 142 SMs, 96 MB L2), CUDA 12.6.85, driver 560.35.03, Release build, `CMAKE_CUDA_ARCHITECTURES=native`, gfortran 13.3, LAPACK, OpenMP on 8 threads, MKL `mkl_rt` with the GNU threading layer.
+Matrices are diagonally dominant random bands with `klu ≈ n/100`. Total time is factorization + solve.
 
-## 🛠 Build
+| n | klu | nrhs | GSPIKE mixed | GSPIKE double | MKL double band | Fortran SPIKE-SMP | mixed vs MKL | double vs MKL |
+|--:|----:|-----:|-------------:|--------------:|----------------:|------------------:|-------------:|--------------:|
+| 10000 | 100 | 1 | 14.22 ms | 25.43 ms | 27.84 ms | 8.47 ms | **1.96×** | **1.09×** |
+| 25000 | 250 | 1 | 63.21 ms | 107.73 ms | 118.70 ms | 69.88 ms | **1.88×** | **1.10×** |
+| 50000 | 500 | 2 | 209.11 ms | 432.93 ms | 551.20 ms | 399.15 ms | **2.64×** | **1.27×** |
+| 80000 | 800 | 1 | 570.32 ms | 1438.16 ms | 1520.06 ms | 1353.80 ms | **2.67×** | **1.06×** |
 
-Requires CUDA and CMake ≥ 3.24 (for `CMAKE_CUDA_ARCHITECTURES=native`); C++20 is used.
-The benchmark builds by default.
-The optional CPU reference (Fortran + LAPACK + OpenMP) and the MKL direct-solver head-to-head are enabled automatically when their dependencies are found, and skipped otherwise.
-Neither is ever linked into the library; no cuBLAS or cuSPARSE dependency remains.
+Measured factorization throughput:
+
+| Path | n | klu | nrhs | Factorization | Solve | GFLOP/s | Retained memory |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `double` | 80000 | 800 | 1 | 1361.11 ms | 78.17 ms | 617.66 | 1852 MB |
+| `float` | 80000 | 800 | 1 | 486.14 ms | 38.48 ms | 1729.33 | 1416 MB |
+| `mixed` | 80000 | 800 | 1 | 487.32 ms | 81.86 ms | 1725.16 | 1908 MB |
+
+Large tested cases:
+
+| Case | Size | Result |
+|---|---|---|
+| `double`, `n = 200000`, `klu = 2000`, 1 RHS | 6.4 GB band matrix | 11.42 s total, `3.51e-15` residual |
+| `mixed`, same case | 6.4 GB band matrix | 8.31 s total, `2.49e-12` residual |
+| `float`, `n = 1100000`, `klu = 1000`, 1 RHS | 2,201,100,000 matrix elements | 17.21 s factor, 0.64 s solve |
+
+Full sweeps, per-phase timings, and reproduction commands: [`bench/README.md`](bench/README.md).
+
+## Build
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -123,31 +176,88 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-The top-level `CMakeLists.txt` only builds the library; tests live in `tests/CMakeLists.txt` and benchmarks in `bench/CMakeLists.txt`, and neither is added when `gspike` is a subdirectory of another project.
-The library target is `gspike` (alias `gspike::gspike`); the public headers are `include/gspike/spike.h` and `include/gspike/spike_half.h` (half precision), and the only link dependency is the CUDA runtime.
-The public templates are constrained by a C++20 concept: `float` and `double` are always accepted, `std::float16_t` is admitted when the toolchain provides C++23 `<stdfloat>` (`GSPIKE_HAS_FLOAT16_T`), and CUDA's `__half` is accepted in device builds (`GSPIKE_HAS_CUDA_HALF`).
-Other scalar types are rejected at compile time; `float` and `double` are instantiated in `spike.cu`, while the `__half` specialization lives in the parallel `spike_half.cu` so the two implementations stay separate.
-`mixed_half_solver` (from `include/gspike/spike_half.h`) factorizes a double matrix in `__half` and runs four double-residual refinement iterations to recover accuracy comparable to the float mixed path; its implementation is in `mixed_half.cu`.
+Standalone CMake targets:
 
-## 🧪 Tests
+| Target | Contents |
+|---|---|
+| `gspike` / `gspike::gspike` | Library |
+| `spike_tests` | Test suite |
+| `spike_bench` | Benchmark CLI |
+| `spike_duel` | Four-solver head-to-head (Fortran, LAPACK, OpenMP, MKL required) |
 
-`spike_tests` checks float, double and `__half` against a dense host LU reference and the relative residual: tridiagonal, diagonally dominant, asymmetric and one-sided bands, wide bands, forced/automatic partitions, multiple RHS, non-dominant matrices with pivoting (including full spikes), warp solves with partially filled terminal blocks, solver reuse, `opts::profile`, argument validation and a randomized fuzz pass.
-Both mixed solvers are checked against the dense reference and a shape/partition sweep; the half mixed path verifies that four refinements recover float-mixed accuracy.
+When `GSPIKE_BENCH=OFF`, the benchmark targets are skipped. When `gspike` is added as a subdirectory, only the library is built.
 
-Benchmark tools, results and how to run them are documented in [bench/README.md](bench/README.md).
+Public headers:
 
-## 📌 Good to know
+```text
+include/gspike/spike.h        float, double, mixed float/double
+include/gspike/spike_half.h   __half, mixed half/double
+```
 
-- `solver<T>::det()` and `det_sign()` read the determinant from the existing LU factors — no extra factorization or solve. `mixed_solver` and `mixed_half_solver` expose the same methods from their float / `__half` factorizations. The sign is accumulated independently, so it stays valid when the magnitude overflows or underflows; a perturbed pivot (zero diagonal) makes both zero. The sign is only trustworthy for well-conditioned matrices.
-- `opts::full_spikes` costs `2*klu*n` scalars.
-  It is auto-enabled only within a device-memory budget; `--no-full-spikes` disables the automatic choice.
-  Accuracy is unchanged.
-- `opts::profile` prints phase timings to stderr and adds event synchronizations.
-- `info > 0` is the first zero (perturbed) pivot: values ≤ `n` are rows of `A`, larger ones belong to the reduced interface system.
-  Check the residual.
-- `solver`, `mixed_solver` and `mixed_half_solver` keep the pointer to `A`, so `A` must outlive them; both mixed solvers read the original double matrix on every solve for the residual.
-  `solve()` uses private scratch and is not thread-safe on one object; separate objects are independent.
-- CUDA launch failures throw `std::runtime_error`; asynchronous kernel errors surface at the next synchronization.
-  Bad arguments return negative `info` (or throw from the `solver` constructor).
-- `n` and `n * nrhs` must fit in a 32-bit int; `lda * n` may exceed it.
-  See [bench/README.md](bench/README.md) for a measured 2.2 G-element float case.
+## Benchmark CLI
+
+```sh
+./build/spike_bench                              # double sweep
+./build/spike_bench --type float                 # float sweep
+./build/spike_bench --type float16               # __half sweep
+./build/spike_bench --type mixed                 # float factors, double residual
+./build/spike_bench --type mixed16               # __half factors, 4 refinements
+./build/spike_bench 200000 50 4 32               # n klu nrhs parts
+./build/spike_bench --profile --type mixed       # per-phase GPU timings
+./build/spike_bench --full-spikes --type mixed   # force full-spike correction
+./build/spike_bench --no-full-spikes --type mixed
+./build/spike_bench --no-tensor-cores --type mixed
+./build/spike_bench --type cpu                   # Fortran SPIKE-SMP reference
+./build/spike_bench --compare                    # CPU vs GPU sweep
+./build/spike_duel 50000 500 2                   # four direct solvers
+```
+
+## Tests
+
+`spike_tests` checks `float`, `double`, and `__half` against a dense host LU reference, white-box residuals, and output comparison against dense solves.
+
+Covered shapes and modes:
+
+- tridiagonal, diagonally dominant, asymmetric, one-sided, and wide bands
+- forced and automatic partitions, including `p = 1`
+- non-dominant matrices with partial pivoting and full spikes
+- multiple right-hand sides, solver reuse, and an unmodified `A`
+- `opts::profile`, argument validation, and randomized fuzz cases
+- warp solves with partially filled terminal blocks
+- determinant and determinant sign against dense LU
+- mixed float/double and mixed half/double sweeps across bandwidths and partitions
+- tensor-core and scalar solve paths
+
+## Behavior
+
+| Item | Behavior |
+|---|---|
+| `info == 0` | Success |
+| `info < 0` | Illegal argument or invalid pointer/dimension |
+| `info > 0` | First zero pivot; values `≤ n` are rows of `A`, larger values belong to the interface system |
+| Perturbed pivot | `det()` and `det_sign()` return zero |
+| `det()` / `det_sign()` | Read from existing factors; no extra factorization or solve |
+| `full_spikes` | Stores `2*klu*n` scalars; auto-enabled at ≤ 512 MB and ≥ 3× free memory |
+| `profile` | Prints phase timings to stderr; adds event synchronizations |
+| `tensor_cores` | Runtime gate: compute capability ≥ 8.0; scalar path otherwise |
+| Lifetime | Solvers keep the `A` pointer; `A` must outlive the solver |
+| Thread safety | One `solve()` at a time per object; separate objects are independent |
+| Errors | CUDA launch failures throw `std::runtime_error`; async errors surface at the next synchronization |
+| Index width | `n` and `n*nrhs` fit in 32-bit `int`; `lda*n` may exceed it |
+| Zero RHS | `nrhs == 0` returns success |
+
+## Repository Layout
+
+```text
+include/gspike/       Public headers
+src/                  CUDA implementation
+tests/                Test suite
+bench/                Benchmarks and measurements
+ref/                  Fortran SPIKE-SMP / LAPACK reference
+scripts/              Formatting
+.github/workflows/    CI
+```
+
+## License
+
+GPL-3.0. Copyright (C) 2026 Theodore Chang. See [`LICENSE`](LICENSE).
