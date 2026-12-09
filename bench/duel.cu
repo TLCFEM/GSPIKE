@@ -26,15 +26,17 @@
 // method.  Only direct solvers are compared: no iterative methods.
 
 #include "spike_ref.h"
+#include "spike_ref_s.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <gspike/spike.h>
 #include <memory>
-#include <mkl/mkl.h>
+#include <mkl.h>
 #include <random>
 #include <vector>
 
@@ -199,6 +201,55 @@ namespace {
         return t;
     }
 
+    // MKL single-precision general band LU: sgbtrf + sgbtrs.
+    result run_mkl_f(const int n, const int klu, const int nrhs, const std::vector<double>& a, const std::vector<double>& b, const int lda) {
+        result t;
+        const int ldab = 3 * klu + 1, off = 2 * klu;
+        std::vector<float> ab((size_t)ldab * n, 0.0f), rhs((size_t)n * nrhs);
+        for(int j = 0; j < n; ++j)
+            for(int i = std::max(0, j - klu); i <= std::min(n - 1, j + klu); ++i)
+                ab[(size_t)j * ldab + off + i - j] = (float)a[(size_t)j * lda + klu + i - j];
+        for(size_t i = 0; i < rhs.size(); ++i) rhs[i] = (float)b[i];
+        std::vector<int> ipiv(n);
+        int info = 0;
+        const char trans = 'N';
+
+        {
+            auto abw = ab, rhsw = rhs;
+            auto ipivw = ipiv;
+            sgbtrf_(&n, &n, &klu, &klu, abw.data(), &ldab, ipivw.data(), &info);
+            check_info(info, "MKL sgbtrf (warmup)");
+            sgbtrs_(&trans, &n, &klu, &klu, &nrhs, abw.data(), &ldab, ipivw.data(), rhsw.data(), &n, &info);
+            check_info(info, "MKL sgbtrs (warmup)");
+        }
+
+        const auto start = std::chrono::steady_clock::now();
+        sgbtrf_(&n, &n, &klu, &klu, ab.data(), &ldab, ipiv.data(), &info);
+        const auto fac = std::chrono::steady_clock::now();
+        check_info(info, "MKL sgbtrf");
+        t.factor_ms = std::chrono::duration<double, std::milli>(fac - start).count();
+
+        {
+            auto rhsw = rhs;
+            sgbtrs_(&trans, &n, &klu, &klu, &nrhs, ab.data(), &ldab, ipiv.data(), rhsw.data(), &n, &info);
+            check_info(info, "MKL sgbtrs (warmup solve)");
+        }
+        std::vector<float> x = rhs;
+        double total = 0;
+        for(int r = 0; r < kReps; ++r) {
+            x = rhs;
+            const auto s0 = std::chrono::steady_clock::now();
+            sgbtrs_(&trans, &n, &klu, &klu, &nrhs, ab.data(), &ldab, ipiv.data(), x.data(), &n, &info);
+            const auto s1 = std::chrono::steady_clock::now();
+            total += std::chrono::duration<double, std::milli>(s1 - s0).count();
+        }
+        check_info(info, "MKL sgbtrs");
+        t.solve_ms = total / kReps;
+        std::vector<double> xd(x.begin(), x.end());
+        t.relres = residual(n, klu, lda, a, xd.data(), n, b, nrhs);
+        return t;
+    }
+
     // Original Fortran SPIKE-SMP solver; the wrapper reports factor time.
     result run_fortran(const int n, const int klu, const int nrhs, const std::vector<double>& a, const std::vector<double>& b, const int lda, const int nthreads) {
         result t;
@@ -230,7 +281,43 @@ namespace {
         return t;
     }
 
-    void run_case(const int n, const int klu, const int nrhs, const bool dominant, const int threads) {
+    // Single-precision Fortran SPIKE-SMP reference.
+    result run_fortran_f(const int n, const int klu, const int nrhs, const std::vector<double>& a, const std::vector<double>& b, const int lda, const int nthreads) {
+        result t;
+        std::vector<float> af(a.size()), bf(b.size());
+        for(size_t i = 0; i < a.size(); ++i) af[i] = (float)a[i];
+        for(size_t i = 0; i < b.size(); ++i) bf[i] = (float)b[i];
+
+        int parts = 0, info = 0;
+        double factor_ms = 0;
+        const int id = spike_ref_create_s(n, klu, klu, af.data(), lda, nthreads, &parts, &factor_ms, &info);
+        if(id < 0 || info != 0) {
+            gspike::detail::print_err("spike_duel: Fortran single create failed (id={} info={})\n", id, info);
+            std::exit(1);
+        }
+        std::vector<float> x = bf;
+        double solve_ms = 0;
+        int sinfo = spike_ref_solve_s(id, nrhs, x.data(), n, &solve_ms); // warm up
+        double total = 0;
+        for(int r = 0; r < kReps; ++r) {
+            std::copy(bf.begin(), bf.end(), x.begin());
+            sinfo = spike_ref_solve_s(id, nrhs, x.data(), n, &solve_ms);
+            total += solve_ms;
+        }
+        spike_ref_destroy_s(id);
+        if(sinfo != 0) {
+            gspike::detail::print_err("spike_duel: Fortran single solve failed (info={})\n", sinfo);
+            std::exit(1);
+        }
+        t.parts = parts;
+        t.factor_ms = factor_ms;
+        t.solve_ms = total / kReps;
+        std::vector<double> xd(x.begin(), x.end());
+        t.relres = residual(n, klu, lda, a, xd.data(), n, b, nrhs);
+        return t;
+    }
+
+    void run_case(const int n, const int klu, const int nrhs, const bool dominant, const int threads, const bool gpu_double) {
         const int lda = 2 * klu + 1;
         std::vector<double> a, b;
         make_band(n, klu, dominant, a, b, nrhs, lda);
@@ -238,21 +325,27 @@ namespace {
         const auto gm = run_gpu(n, klu, nrhs, a, b, lda, [&](const double* da, int ld) {
             return std::make_unique<gspike::mixed_solver>(n, klu, klu, da, ld, gspike::opts{});
         });
-        const auto gd = run_gpu(n, klu, nrhs, a, b, lda, [&](const double* da, int ld) {
-            return std::make_unique<gspike::solver<double>>(n, klu, klu, da, ld, gspike::opts{});
-        });
+        result gd;
+        if(gpu_double)
+            gd = run_gpu(n, klu, nrhs, a, b, lda, [&](const double* da, int ld) {
+                return std::make_unique<gspike::solver<double>>(n, klu, klu, da, ld, gspike::opts{});
+            });
+        const auto mf = run_mkl_f(n, klu, nrhs, a, b, lda);
         const auto md = run_mkl(n, klu, nrhs, a, b, lda);
+        const auto ff = run_fortran_f(n, klu, nrhs, a, b, lda, threads);
         const auto fp = run_fortran(n, klu, nrhs, a, b, lda, threads);
 
         gspike::detail::print("n={} klu={} nrhs={} dominant={} threads={}\n", n, klu, nrhs, dominant ? 1 : 0, threads);
-        gspike::detail::print("{:<18} {:>6} {:>10} {:>10} {:>10} {:>12}\n", "method", "parts", "factor_ms", "solve_ms", "total_ms", "relres");
+        gspike::detail::print("{:<20} {:>6} {:>10} {:>10} {:>10} {:>12}\n", "method", "parts", "factor_ms", "solve_ms", "total_ms", "relres");
         const auto row = [](const char* name, const result& r) {
-            gspike::detail::print("{:<18} {:>6} {:>10.2f} {:>10.2f} {:>10.2f} {:>12.2e}\n", name, r.parts, r.factor_ms, r.solve_ms, r.total_ms(), r.relres);
+            gspike::detail::print("{:<20} {:>6} {:>10.2f} {:>10.2f} {:>10.2f} {:>12.2e}\n", name, r.parts, r.factor_ms, r.solve_ms, r.total_ms(), r.relres);
         };
         row("gspike mixed", gm);
-        row("gspike double", gd);
+        if(gpu_double) row("gspike double", gd);
+        row("MKL float band", mf);
         row("MKL double band", md);
-        row("Fortran SPIKE", fp);
+        row("Fortran SPIKE float", ff);
+        row("Fortran SPIKE double", fp);
         gspike::detail::print("\n");
     }
 } // namespace
@@ -267,23 +360,30 @@ int main(int argc, char** argv) {
     const int threads = env ? std::atoi(env) : 8;
     mkl_set_num_threads(threads);
 
-    if(argc > 1) {
-        const int n = std::atoi(argv[1]);
-        const int klu = argc > 2 ? std::atoi(argv[2]) : n / 100;
-        const int nrhs = argc > 3 ? std::atoi(argv[3]) : 1;
-        const bool dominant = argc < 5 || std::atoi(argv[4]) != 0;
+    bool gpu_double = true;
+    int pos = 1;
+    if(pos < argc && std::strcmp(argv[pos], "--skip-gpu-double") == 0) {
+        gpu_double = false;
+        ++pos;
+    }
+
+    if(pos < argc) {
+        const int n = std::atoi(argv[pos]);
+        const int klu = pos + 1 < argc ? std::atoi(argv[pos + 1]) : n / 100;
+        const int nrhs = pos + 2 < argc ? std::atoi(argv[pos + 2]) : 1;
+        const bool dominant = pos + 3 >= argc || std::atoi(argv[pos + 3]) != 0;
         if(n < 1 || klu < 0 || nrhs < 1) {
-            gspike::detail::print("usage: {} [n klu nrhs [dominant]]   (DUEL_CPU_THREADS sets both MKL and OpenMP threads)\n", argv[0]);
+            gspike::detail::print("usage: {} [--skip-gpu-double] [n klu nrhs [dominant]]   (DUEL_CPU_THREADS sets both MKL and OpenMP threads)\n", argv[0]);
             return 2;
         }
-        run_case(n, klu, nrhs, dominant, threads);
+        run_case(n, klu, nrhs, dominant, threads, gpu_double);
         return 0;
     }
 
     // Same sweep as spike_bench: bands around 1% of n, few right-hand sides.
-    run_case(10000, 100, 1, true, threads);
-    run_case(25000, 250, 1, true, threads);
-    run_case(50000, 500, 2, true, threads);
-    run_case(80000, 800, 1, true, threads);
+    run_case(10000, 100, 1, true, threads, gpu_double);
+    run_case(25000, 250, 1, true, threads, gpu_double);
+    run_case(50000, 500, 2, true, threads, gpu_double);
+    run_case(80000, 800, 1, true, threads, gpu_double);
     return 0;
 }

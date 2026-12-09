@@ -35,8 +35,9 @@ if (CMAKE_Fortran_COMPILER)
 endif ()
 
 if (CMAKE_Fortran_COMPILER AND LAPACK_FOUND AND OpenMP_Fortran_FOUND)
-    # Original Fortran sources, double-precision real path only.  This library
-    # is linked into the benchmarks alone; the CUDA library never depends on it.
+    # Original Fortran sources, double- and single-precision real paths only.
+    # This library is linked into the benchmarks alone; the CUDA library never
+    # depends on it.
     add_library(gspike_ref STATIC
             ${PROJECT_SOURCE_DIR}/ref/affinity.c
             ${PROJECT_SOURCE_DIR}/ref/f90_functions_wrapper.f90
@@ -45,6 +46,10 @@ if (CMAKE_Fortran_COMPILER AND LAPACK_FOUND AND OpenMP_Fortran_FOUND)
             ${PROJECT_SOURCE_DIR}/ref/dpivul.f
             ${PROJECT_SOURCE_DIR}/ref/dspike_smp.f90
             ${PROJECT_SOURCE_DIR}/ref/spike_ref.f90
+            ${PROJECT_SOURCE_DIR}/ref/sclbprim.f90
+            ${PROJECT_SOURCE_DIR}/ref/spivul.f
+            ${PROJECT_SOURCE_DIR}/ref/sspike_smp.f90
+            ${PROJECT_SOURCE_DIR}/ref/spike_ref_s.f90
     )
     target_include_directories(gspike_ref PRIVATE ${PROJECT_SOURCE_DIR}/ref)
     if (CMAKE_Fortran_COMPILER_ID STREQUAL GNU)
@@ -72,7 +77,7 @@ else ()
     message(STATUS "CPU reference disabled: Fortran, LAPACK or OpenMP not available")
 endif ()
 
-find_path(MKL_INCLUDE_DIR mkl/mkl.h)
+find_path(MKL_INCLUDE_DIR mkl.h)
 find_library(MKL_RT_LIBRARY mkl_rt)
 if (MKL_INCLUDE_DIR AND MKL_RT_LIBRARY AND TARGET gspike_ref)
     add_executable(spike_duel duel.cu)
